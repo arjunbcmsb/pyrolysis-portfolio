@@ -175,7 +175,7 @@ export async function processChat(payload, { env = process.env, fetchImpl = glob
           if (Number.isSafeInteger(usage) && usage > 0 && usage <= reservedUnits) {
             try {
               const settled = await settleBudget(reservedUnits, usage, reservationId, { env, visitorId });
-              if (settled) console.info('Chat usage settled', JSON.stringify({ reserved: reservedUnits, used: usage }));
+              if (settled) console.info('Chat usage settled', JSON.stringify({ model, reserved: reservedUnits, used: usage }));
             } catch { console.warn('Chat usage settlement unavailable'); }
           }
           const answer = safeAnswer(data?.choices?.[0]?.message?.content);
