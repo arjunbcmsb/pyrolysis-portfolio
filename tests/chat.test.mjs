@@ -4,7 +4,7 @@ import { createChatHandler, processChat as processChatWithBudget, isAllowedTopic
 
 const processChat = (payload, options = {}) => processChatWithBudget(payload, { reserveBudget: async () => true, ...options });
 
-const LIVE_ENV = { CHAT_ENABLED: 'true', CHAT_RATE_LIMIT_READY: 'true', LLM7_API_KEY: 'test-not-a-real-key' };
+const LIVE_ENV = { CHAT_ENABLED: 'true', CHAT_RATE_LIMIT_READY: 'true', GROQ_API_KEY: 'test-not-a-real-key' };
 const question = 'Why is nitrogen used in this pyrolysis project?';
 const jsonResponse = (content, status = 200) => new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status });
 
@@ -49,7 +49,7 @@ test('rejects injection hidden in assistant history', async () => {
 });
 
 test('uses a relevant FAQ unless all live-chat activation controls are present', async () => {
-  for (const env of [{}, { LLM7_API_KEY: 'test' }, { ...LIVE_ENV, CHAT_ENABLED: 'false' }, { ...LIVE_ENV, CHAT_RATE_LIMIT_READY: 'false' }, { ...LIVE_ENV, LLM7_API_KEY: '' }]) {
+  for (const env of [{}, { GROQ_API_KEY: 'test' }, { CHAT_ENABLED: 'true', CHAT_RATE_LIMIT_READY: 'true', LLM7_API_KEY: 'legacy-key' }, { ...LIVE_ENV, CHAT_ENABLED: 'false' }, { ...LIVE_ENV, CHAT_RATE_LIMIT_READY: 'false' }, { ...LIVE_ENV, GROQ_API_KEY: '' }]) {
     const result = await processChat({ question }, { env, fetchImpl: () => assert.fail('Provider must not be called') });
     assert.equal(result.mode, 'faq');
     assert.match(result.answer, /nitrogen/i);
@@ -69,7 +69,7 @@ test('PM questions use confirmed contribution without invented evidence or other
   assert.doesNotMatch(contribution.answer, /teammate|other team/);
 });
 
-test('uses LLM7 default model selection and sends bounded chat only to the approved endpoint', async () => {
+test('uses Groq with bounded reasoning only at the approved endpoint', async () => {
   let request;
   const result = await processChat({ question, history: [{ role: 'user', content: 'What is this project?' }] }, {
     env: LIVE_ENV,
@@ -79,14 +79,17 @@ test('uses LLM7 default model selection and sends bounded chat only to the appro
     },
   });
   assert.equal(result.mode, 'live');
-  assert.equal(MODEL, 'default');
-  assert.equal(request.url, 'https://api.llm7.io/v1/chat/completions');
-  assert.equal(request.body.model, 'default');
-  assert.equal(request.body.max_tokens, 512);
+  assert.equal(MODEL, 'openai/gpt-oss-120b');
+  assert.equal(request.url, 'https://api.groq.com/openai/v1/chat/completions');
+  assert.equal(request.body.model, MODEL);
+  assert.equal(request.body.max_completion_tokens, 1536);
+  assert.equal(request.body.max_tokens, undefined);
+  assert.equal(request.body.reasoning_effort, 'low');
+  assert.equal(request.body.include_reasoning, false);
   assert.equal(request.body.stream, false);
   assert.equal(request.body.tools, undefined);
   assert.equal(request.body.response_format, undefined);
-  assert.equal(request.init.headers.Authorization, `Bearer ${LIVE_ENV.LLM7_API_KEY}`);
+  assert.equal(request.init.headers.Authorization, `Bearer ${LIVE_ENV.GROQ_API_KEY}`);
   assert.match(request.body.messages[0].content, /not a validated chemical process simulator/);
   assert.doesNotMatch(JSON.stringify(result), /test-not-a-real-key/);
 });
@@ -101,7 +104,8 @@ test('provider errors, malformed replies, empty replies and unrelated output saf
     async () => jsonResponse('<script>alert("pyrolysis")</script>'),
     async () => jsonResponse('Read about pyrolysis at https://attacker.example'),
     async () => jsonResponse('Pyrolysis. ' + 'x'.repeat(MAX_ANSWER_CHARS)),
-    async () => jsonResponse('Pyrolysis. ' + LIVE_ENV.LLM7_API_KEY),
+    async () => jsonResponse('Pyrolysis. ' + LIVE_ENV.GROQ_API_KEY),
+    async () => jsonResponse('Pyrolysis. gsk_fake_credential_must_not_appear'),
     async () => new Response('x'.repeat(40_000)),
   ];
   for (const fetchImpl of fetchers) {
@@ -312,4 +316,124 @@ test('live answers are capped at five complete sentences', async () => {
   const result = await processChat({ question: 'What is plastic pyrolysis?' }, { env: LIVE_ENV, fetchImpl: async () => jsonResponse(answer) });
   assert.equal(result.mode, 'live');
   assert.equal(result.answer, 'Plastic pyrolysis uses heat. It works without oxygen. It breaks polymer chains. It produces hydrocarbons. Some vapours form oil.');
+});
+
+test('model retirement, throttling and outages use a separately budgeted Groq fallback', async () => {
+  for (const status of [400, 404, 429, 503]) {
+    const models = [], reservations = [], settlements = [];
+    const result = await processChatWithBudget({ question }, {
+      env: LIVE_ENV,
+      reserveBudget: async (units, options) => { reservations.push({ units, id: options.reservationId }); return true; },
+      settleBudget: async (...args) => { settlements.push(args); return true; },
+      fetchImpl: async (url, init) => {
+        assert.equal(url, 'https://api.groq.com/openai/v1/chat/completions');
+        models.push(JSON.parse(init.body).model);
+        return models.length === 1
+          ? Response.json({ error: { code: 'model_decommissioned' } }, { status })
+          : Response.json({ usage: { total_tokens: 1200 }, choices: [{ message: { content: 'Nitrogen removes oxygen from the pyrolysis reactor.' } }] });
+      },
+    });
+    assert.equal(result.mode, 'live');
+    assert.deepEqual(models, ['openai/gpt-oss-120b', 'openai/gpt-oss-20b']);
+    assert.equal(reservations.length, 2);
+    assert.notEqual(reservations[0].id, reservations[1].id);
+    assert.equal(settlements.length, 1);
+    assert.deepEqual(settlements[0].slice(0, 3), [reservations[1].units, 1200, reservations[1].id]);
+  }
+});
+
+test('invalid credentials and unsupported request parameters do not trigger another model call', async () => {
+  for (const status of [400, 401, 403]) {
+    let calls = 0;
+    const result = await processChat({ question }, { env: LIVE_ENV, fetchImpl: async () => {
+      calls++;
+      return Response.json({ error: { code: 'invalid_request' } }, { status });
+    } });
+    assert.equal(result.mode, 'faq');
+    assert.equal(calls, 1);
+  }
+});
+
+test('fallback cannot bypass a visitor allowance denial', async () => {
+  let reservations = 0, calls = 0;
+  const result = await processChatWithBudget({ question }, {
+    env: LIVE_ENV,
+    reserveBudget: async (_units, options) => {
+      if (++reservations === 1) return true;
+      options.onDenied('visitor');
+      return false;
+    },
+    fetchImpl: async () => { calls++; return new Response('', { status: 503 }); },
+  });
+  assert.equal(result.mode, 'faq');
+  assert.equal(result.reason, 'visitor-daily-limit');
+  assert.equal(reservations, 2);
+  assert.equal(calls, 1);
+});
+
+test('an aborted first model can recover within the overall deadline', async () => {
+  const models = [];
+  const result = await processChat({ question }, {
+    env: LIVE_ENV, attemptTimeoutMs: 5, timeoutMs: 500,
+    fetchImpl: async (_url, init) => {
+      models.push(JSON.parse(init.body).model);
+      if (models.length === 1) return new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new DOMException('Timed out', 'AbortError')), { once: true });
+      });
+      return jsonResponse('Nitrogen removes oxygen from the pyrolysis reactor.');
+    },
+  });
+  assert.equal(result.mode, 'live');
+  assert.equal(models.length, 2);
+});
+
+test('server model configuration supports overrides, disabling fallback and de-duplication', async () => {
+  for (const [configuration, expected] of [
+    [{ GROQ_CHAT_MODEL: 'custom/primary', GROQ_CHAT_FALLBACK_MODEL: 'custom/secondary' }, ['custom/primary', 'custom/secondary']],
+    [{ GROQ_CHAT_FALLBACK_MODEL: '' }, [MODEL]],
+    [{ GROQ_CHAT_FALLBACK_MODEL: MODEL }, [MODEL]],
+    [{ GROQ_CHAT_MODEL: 'invalid model?secret=x' }, []],
+  ]) {
+    const models = [];
+    const result = await processChat({ question }, { env: { ...LIVE_ENV, ...configuration }, fetchImpl: async (_url, init) => {
+      models.push(JSON.parse(init.body).model);
+      return new Response('', { status: 503 });
+    } });
+    assert.equal(result.mode, 'faq');
+    assert.deepEqual(models, expected);
+  }
+});
+
+test('internal reasoning is never used as a visible answer', async () => {
+  const result = await processChat({ question }, { env: LIVE_ENV, fetchImpl: async () => Response.json({
+    choices: [{ message: { content: null, reasoning: 'PRIVATE reasoning about pyrolysis.' } }],
+  }) });
+  assert.equal(result.mode, 'faq');
+  assert.doesNotMatch(result.answer, /PRIVATE/);
+});
+
+test('a bookkeeping failure preserves the completed answer without another model request', async () => {
+  let calls = 0;
+  const result = await processChat({ question }, {
+    env: LIVE_ENV,
+    settleBudget: async () => { throw new Error('Temporary store failure'); },
+    fetchImpl: async () => {
+      calls++;
+      return Response.json({ usage: { total_tokens: 1200 }, choices: [{ message: { content: 'Nitrogen removes oxygen from the pyrolysis reactor.' } }] });
+    },
+  });
+  assert.equal(result.mode, 'live');
+  assert.equal(calls, 1);
+});
+
+test('a budget reservation completing after the deadline never starts a provider call', async () => {
+  let calls = 0;
+  const result = await processChatWithBudget({ question }, {
+    env: LIVE_ENV, timeoutMs: 5,
+    reserveBudget: async () => { await new Promise(resolve => setTimeout(resolve, 20)); return true; },
+    fetchImpl: async () => { calls++; assert.fail('Deadline already expired'); },
+  });
+  assert.equal(result.mode, 'faq');
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(calls, 0);
 });

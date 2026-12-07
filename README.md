@@ -52,7 +52,7 @@ To try it, open the [simulation](https://pyrolysis3d.vercel.app/#simulation), wa
 
 - **Delivery:** completed the Unity application and later launched the public web experience with an AI assistant.
 - **User feedback:** qualitative feedback from university professors and students supported its usefulness as an educational visualisation.
-- **Release quality:** passed 44 automated checks covering the assistant, usage controls, analytics consent and Unity integration. Browser checks covered key interactions and layouts across screen sizes.
+- **Release quality:** passed 52 automated checks covering the assistant, usage controls, analytics consent and Unity integration. Browser checks covered key interactions and layouts across screen sizes.
 - **Product measurement:** added optional visitor analytics with clear consent choices. Visitors can decline tracking and still use the simulation and chat.
 
 **Next evaluation:** compare students' explanations before and after using the application to assess learning gains and identify where more guidance is needed. Evidence so far covers delivery, software testing and qualitative feedback.
@@ -67,7 +67,7 @@ To try it, open the [simulation](https://pyrolysis3d.vercel.app/#simulation), wa
 | Usage protection | [Shared budget](server/budget.mjs), [budget checks](tests/budget.test.mjs) |
 | Optional statistics | [Consent controls](public/analytics.js), [consent checks](tests/analytics.test.mjs) |
 
-**Stack:** Unity, C#, Blender, HTML, CSS, JavaScript, Node.js, Vercel, LLM7 and Upstash Redis. The website has no npm runtime dependencies.
+**Stack:** Unity, C#, Blender, HTML, CSS, JavaScript, Node.js, Vercel, Groq and Upstash Redis. The website has no npm runtime dependencies.
 
 This repository contains the website source, server-side assistant, automated tests and compiled Unity Web export. Original Unity C# scripts, Blender source files and the private project report are not included.
 

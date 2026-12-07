@@ -5,11 +5,14 @@ import { PROJECT_KNOWLEDGE, TOPIC_REFUSAL, getFaq } from '../server/knowledge.mj
 
 export const MAX_BODY_BYTES = 8192;
 export const MAX_ANSWER_CHARS = 1100;
-export const MAX_OUTPUT_TOKENS = 512;
+// Includes the model's internal reasoning allowance as well as the short answer.
+export const MAX_OUTPUT_TOKENS = 1536;
 export const MAX_PROVIDER_INPUT_BYTES = 16_000;
-export const MODEL = 'default';
-const API_URL = 'https://api.llm7.io/v1/chat/completions';
+export const MODEL = 'openai/gpt-oss-120b';
+const FALLBACK_MODEL = 'openai/gpt-oss-20b';
+const API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const TIMEOUT_MS = 30_000;
+const ATTEMPT_TIMEOUT_MS = 12_000;
 
 class InputError extends Error {
   constructor(message, status = 400) {
@@ -61,7 +64,7 @@ export function validatePayload(payload) {
 function safeAnswer(value) {
   if (typeof value !== 'string') return null;
   const text = value.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-  if (!text || text.length > MAX_ANSWER_CHARS || /<[^>]*>|https?:\/\/|\b(?:sk-|llm7[_-])\S{8,}/i.test(text)) return null;
+  if (!text || text.length > MAX_ANSWER_CHARS || /<[^>]*>|https?:\/\/|\b(?:sk-|gsk_|llm7[_-])\S{8,}/i.test(text)) return null;
   if (OUTPUT_META.test(text) || OFF_TOPIC.test(text) || !TOPICS.test(text)) return null;
   const sentences = new Intl.Segmenter('en-GB', { granularity: 'sentence' }).segment(text.replace(/[\u2013\u2014]/g, ','));
   return [...sentences].slice(0, 5).map(({ segment }) => segment).join('').trim();
@@ -91,7 +94,15 @@ async function readProviderJson(response) {
   return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-export async function processChat(payload, { env = process.env, fetchImpl = globalThis.fetch, timeoutMs = TIMEOUT_MS, reserveBudget = reserveChatBudget, settleBudget = settleChatBudget, visitorId } = {}) {
+function chatModels(env) {
+  const primary = env.GROQ_CHAT_MODEL?.trim() || MODEL;
+  const secondary = env.GROQ_CHAT_FALLBACK_MODEL === undefined ? FALLBACK_MODEL : env.GROQ_CHAT_FALLBACK_MODEL.trim();
+  const models = [...new Set([primary, secondary].filter(Boolean))];
+  // Configuration is server-owned; visitors cannot choose models or endpoints.
+  return models.every(model => /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(model)) ? models : [];
+}
+
+export async function processChat(payload, { env = process.env, fetchImpl = globalThis.fetch, timeoutMs = TIMEOUT_MS, attemptTimeoutMs = ATTEMPT_TIMEOUT_MS, reserveBudget = reserveChatBudget, settleBudget = settleChatBudget, visitorId } = {}) {
   const { question, history } = validatePayload(payload);
   const isFollowUp = /\b(?:it|its|that|those|these|they|them|their|he|his)\b|^(?:why|how so|tell me more|explain more|go on)[?.!\s]*$/i.test(question)
     && history.some((message) => message.role === 'user' && isAllowedTopic(message.content));
@@ -101,33 +112,21 @@ export async function processChat(payload, { env = process.env, fetchImpl = glob
   const fallback = getFaq(question);
   const pinnedQuestion = question.toLowerCase().replace(/[?!.]+$/g, '').trim();
   if (['hi', 'hello', 'hey'].includes(pinnedQuestion)) return { ...fallback, source: 'Prepared project answer' };
-  const key = env.LLM7_API_KEY?.trim();
+  const key = env.GROQ_API_KEY?.trim();
   if (env.CHAT_ENABLED !== 'true' || env.CHAT_RATE_LIMIT_READY !== 'true' || !key) return fallback;
 
   const controller = new AbortController();
-  const reservationId = randomUUID();
-  let reservedUnits;
-  let budgetDenied;
-  const callProvider = async (url, init) => {
-    const requestBytes = Buffer.byteLength(init.body, 'utf8');
-    reservedUnits = requestBytes + MAX_OUTPUT_TOKENS + 128;
-    if (requestBytes > MAX_PROVIDER_INPUT_BYTES || !await reserveBudget(reservedUnits, { env, reservationId, visitorId, onDenied: (reason) => { budgetDenied = reason; } })) {
-      console.warn('Chat provider request skipped by local allowance protection');
-      return null;
-    }
-    return fetchImpl(url, init);
-  };
   let timer;
   try {
     const request = (async () => {
-      const response = await callProvider(API_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-        signal: controller.signal,
-        body: JSON.stringify({
-          model: MODEL,
+      for (const model of chatModels(env)) {
+        if (controller.signal.aborted) return fallback;
+        const body = JSON.stringify({
+          model,
           stream: false,
-          max_tokens: MAX_OUTPUT_TOKENS,
+          max_completion_tokens: MAX_OUTPUT_TOKENS,
+          reasoning_effort: 'low',
+          include_reasoning: false,
           temperature: 0.2,
           messages: [
             {
@@ -140,33 +139,59 @@ export async function processChat(payload, { env = process.env, fetchImpl = glob
               content: question,
             },
           ],
-        }),
-      });
-      if (!response) return budgetDenied === 'visitor' ? { ...fallback, reason: 'visitor-daily-limit' } : fallback;
-      if (!response.ok) {
-        let errorData;
-        try { errorData = await readProviderJson(response); } catch { /* Never log a raw upstream error. */ }
-        const description = JSON.stringify(errorData ?? {}).toLowerCase();
-        const categories = ['quota', 'daily', 'token', 'credit', 'balance', 'rate', 'request', 'capacity', 'model', 'plan', 'limit', 'exceeded', 'wait', 'retry', 'seconds', 'hour', 'minute'];
-        console.warn('Chat provider unavailable', JSON.stringify({ status: response.status, hints: categories.filter(word => description.includes(word)), retryAfter: /^\d{1,6}$/.test(response.headers.get('retry-after') ?? '') ? Number(response.headers.get('retry-after')) : null }));
-        return fallback;
+        });
+        const reservationId = randomUUID();
+        const requestBytes = Buffer.byteLength(body, 'utf8');
+        const reservedUnits = requestBytes + MAX_OUTPUT_TOKENS + 128;
+        let budgetDenied;
+        if (requestBytes > MAX_PROVIDER_INPUT_BYTES || !await reserveBudget(reservedUnits, { env, reservationId, visitorId, onDenied: reason => { budgetDenied = reason; } })) {
+          console.warn('Chat provider request skipped by local allowance protection');
+          return budgetDenied === 'visitor' ? { ...fallback, reason: 'visitor-daily-limit' } : fallback;
+        }
+        if (controller.signal.aborted) return fallback;
+        try {
+          const response = await fetchImpl(API_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(attemptTimeoutMs)]),
+            body,
+          });
+          if (!response.ok) {
+            let errorData;
+            try { errorData = await readProviderJson(response); } catch { /* Never log a raw upstream error. */ }
+            const description = JSON.stringify(errorData ?? {}).toLowerCase();
+            const categories = ['quota', 'daily', 'token', 'credit', 'balance', 'rate', 'request', 'capacity', 'model', 'plan', 'limit', 'exceeded', 'wait', 'retry', 'seconds', 'hour', 'minute'];
+            console.warn('Chat provider unavailable', JSON.stringify({ model, status: response.status, hints: categories.filter(word => description.includes(word)), retryAfter: /^\d{1,6}$/.test(response.headers.get('retry-after') ?? '') ? Number(response.headers.get('retry-after')) : null }));
+            // A second production model can recover from retirement, per-model
+            // rate limits or an upstream outage. Never retry invalid credentials.
+            const retired = ['model_decommissioned', 'model_not_found'].includes(errorData?.error?.code);
+            if ((response.status === 400 && retired) || [404, 408, 429, 500, 502, 503, 504].includes(response.status)) continue;
+            return fallback;
+          }
+          const data = await readProviderJson(response);
+          // Once the model has answered, allow bounded Redis bookkeeping to finish.
+          clearTimeout(timer);
+          const usage = data?.usage?.total_tokens;
+          if (Number.isSafeInteger(usage) && usage > 0 && usage <= reservedUnits) {
+            try {
+              const settled = await settleBudget(reservedUnits, usage, reservationId, { env, visitorId });
+              if (settled) console.info('Chat usage settled', JSON.stringify({ reserved: reservedUnits, used: usage }));
+            } catch { console.warn('Chat usage settlement unavailable'); }
+          }
+          const answer = safeAnswer(data?.choices?.[0]?.message?.content);
+          if (!answer || answer.includes(key)) {
+            const raw = data?.choices?.[0]?.message?.content;
+            const cleaned = typeof raw === 'string' ? raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim() : '';
+            console.warn('Chat reply unavailable', JSON.stringify({ finish: data?.choices?.[0]?.finish_reason, tokens: Number(data?.usage?.completion_tokens) || 0, kind: typeof raw, length: cleaned.length, html: /<[^>]*>/.test(cleaned), links: /https?:\/\//i.test(cleaned), internalDetails: OUTPUT_META.test(cleaned), offTopic: OFF_TOPIC.test(cleaned), topical: TOPICS.test(cleaned) }));
+            return fallback;
+          }
+          return { answer, mode: 'live', source: 'AI answer using project notes' };
+        } catch {
+          if (controller.signal.aborted) return fallback;
+          console.warn('Chat provider request unavailable', JSON.stringify({ model }));
+        }
       }
-      const data = await readProviderJson(response);
-      // Once the model has answered, allow bounded Redis bookkeeping to finish.
-      clearTimeout(timer);
-      const usage = data?.usage?.total_tokens;
-      if (Number.isSafeInteger(usage) && usage > 0 && usage <= reservedUnits) {
-        const settled = await settleBudget(reservedUnits, usage, reservationId, { env, visitorId });
-        if (settled) console.info('Chat usage settled', JSON.stringify({ reserved: reservedUnits, used: usage }));
-      }
-      const answer = safeAnswer(data?.choices?.[0]?.message?.content);
-      if (!answer || answer.includes(key)) {
-        const raw = data?.choices?.[0]?.message?.content;
-        const cleaned = typeof raw === 'string' ? raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim() : '';
-        console.warn('Chat reply unavailable', JSON.stringify({ finish: data?.choices?.[0]?.finish_reason, tokens: Number(data?.usage?.completion_tokens) || 0, kind: typeof raw, length: cleaned.length, html: /<[^>]*>/.test(cleaned), links: /https?:\/\//i.test(cleaned), internalDetails: OUTPUT_META.test(cleaned), offTopic: OFF_TOPIC.test(cleaned), topical: TOPICS.test(cleaned) }));
-        return fallback;
-      }
-      return { answer, mode: 'live', source: 'AI answer using project notes' };
+      return fallback;
     })();
     const deadline = new Promise((resolve) => {
       timer = setTimeout(() => {
@@ -191,7 +216,7 @@ function header(req, name) {
 
 export function visitorBudgetId(req, env = process.env) {
   const ip = header(req, 'x-vercel-forwarded-for')?.trim();
-  const secret = env.LLM7_API_KEY?.trim();
+  const secret = env.GROQ_API_KEY?.trim();
   if (env.VERCEL !== '1' || !secret || !ip || !isIP(ip)) return undefined;
   return createHmac('sha256', secret).update(`pyrolysis-chat-visitor-v1:${ip.toLowerCase()}`).digest('hex');
 }
